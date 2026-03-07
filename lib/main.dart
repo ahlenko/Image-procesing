@@ -8,6 +8,8 @@ import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 import 'package:image_gallery_saver_plus/image_gallery_saver_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'dart:convert';
+import 'dart:math';
 
 void main() {
   runApp(const MyApp());
@@ -39,6 +41,18 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
   bool _isSaving = false;
   final ImagePicker _picker = ImagePicker();
 
+  String _measurementResult = '';
+  final List<Map<String, dynamic>> _measurements = [];
+  final List<Rect> _detectedSymbols = [];
+
+  // Параметри для налаштування (можна зробити регульованими через UI)
+  double _sauvolaK = 0.2; // параметр k для методу Sauvola
+  int _windowSize = 25; // розмір вікна для локальної обробки
+  double _minAspectRatio = 0.2; // мінімальне співвідношення сторін
+  double _maxAspectRatio = 2.5; // максимальне співвідношення сторін
+  double _minSolidity = 0.3; // мінімальна твердість (solidity)
+  double _maxSolidity = 1.0; // максимальна твердість
+
   Future<void> _pickImage() async {
     try {
       final XFile? pickedFile = await _picker.pickImage(
@@ -49,6 +63,8 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
         setState(() {
           _originalImage = File(pickedFile.path);
           _processedImage = null;
+          _detectedSymbols.clear();
+          _measurementResult = '';
         });
       }
     } catch (e) {
@@ -70,7 +86,7 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
       img.Image? originalImg = img.decodeImage(imageBytes);
 
       if (originalImg != null) {
-        img.Image processedImg = _applyImageProcessing(originalImg);
+        img.Image processedImg = _applyEnhancedProcessing(originalImg);
 
         final processedFile = await _saveImage(processedImg);
 
@@ -89,64 +105,217 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
     }
   }
 
-  img.Image _applyImageProcessing(img.Image input) {
-    // 1) Grayscale
+  /// Покращений метод обробки зображення
+  img.Image _applyEnhancedProcessing(img.Image input) {
+    // 1) Перетворення в градації сірого
     img.Image gray = img.grayscale(input);
 
-    // 2) Resize up
-    if (gray.width < 1200) {
-      gray = img.copyResize(
-        gray,
-        width: gray.width * 2,
-        interpolation: img.Interpolation.cubic,
-      );
-    }
+    // 2) CLAHE (вирівнювання контрасту) для покращення локального контрасту
+    img.Image enhanced = _clahe(gray, clipLimit: 2.0, gridSize: 8);
 
-    // 3) Denoise
-    img.Image blurred = img.gaussianBlur(gray, radius: 1);
+    // 3) Розмиття для зменшення шуму (менший радіус для збереження деталей)
+    img.Image blurred = img.gaussianBlur(enhanced, radius: 1);
 
-    // 4) Adaptive threshold
-    img.Image binary = _adaptiveThreshold(blurred, blockSize: 25, c: 10);
+    // 4) Покращена адаптивна бінаризація (Sauvola)
+    img.Image binary = _sauvolaThreshold(
+      blurred,
+      windowSize: _windowSize,
+      k: _sauvolaK,
+    );
 
-    // 5) Morphological close
-    img.Image closed = _morphologicalClose(binary);
+    // 5) Морфологічне відкриття (ерозія + дилатація) для видалення шуму
+    img.Image opened = _morphologicalOpen(binary, kernelSize: 2);
 
-    // 6) Remove small noise dots
-    img.Image cleaned = _removeSmallComponents(closed, minSize: 25);
+    // 6) Морфологічне закриття для з'єднання розірваних частин
+    img.Image closed = _morphologicalClose(opened, kernelSize: 3);
 
-    return cleaned;
+    return closed;
   }
 
-  img.Image _adaptiveThreshold(
+  /// CLAHE (Contrast Limited Adaptive Histogram Equalization)
+  img.Image _clahe(
     img.Image input, {
-    int blockSize = 25,
-    int c = 10,
+    double clipLimit = 2.0,
+    int gridSize = 8,
   }) {
     final output = img.Image.from(input);
+    final int width = input.width;
+    final int height = input.height;
 
-    int half = blockSize ~/ 2;
+    // Розмір тайлу
+    final int tileWidth = width ~/ gridSize;
+    final int tileHeight = height ~/ gridSize;
 
-    for (int y = 0; y < input.height; y++) {
-      for (int x = 0; x < input.width; x++) {
-        int sum = 0;
-        int count = 0;
+    if (tileWidth < 8 || tileHeight < 8)
+      return input; // Занадто мале зображення
 
-        for (int dy = -half; dy <= half; dy++) {
-          for (int dx = -half; dx <= half; dx++) {
-            int nx = x + dx;
-            int ny = y + dy;
+    // Обчислення гістограм для кожного тайлу
+    List<List<List<int>>> tileHistograms = [];
 
-            if (nx >= 0 && nx < input.width && ny >= 0 && ny < input.height) {
-              sum += input.getPixel(nx, ny).r.toInt();
-              count++;
-            }
+    for (int ty = 0; ty < gridSize; ty++) {
+      for (int tx = 0; tx < gridSize; tx++) {
+        List<int> hist = List.filled(256, 0);
+
+        int startX = tx * tileWidth;
+        int startY = ty * tileHeight;
+        int endX = (tx == gridSize - 1) ? width : startX + tileWidth;
+        int endY = (ty == gridSize - 1) ? height : startY + tileHeight;
+
+        // Збір гістограми
+        for (int y = startY; y < endY; y++) {
+          for (int x = startX; x < endX; x++) {
+            int val = input.getPixel(x, y).r.toInt();
+            hist[val]++;
           }
         }
 
-        int mean = sum ~/ count;
+        // Обмеження контрасту (clipping)
+        int clipLimitPixels = (clipLimit * (tileWidth * tileHeight) / 256)
+            .round();
+        int excess = 0;
+
+        for (int i = 0; i < 256; i++) {
+          if (hist[i] > clipLimitPixels) {
+            excess += hist[i] - clipLimitPixels;
+            hist[i] = clipLimitPixels;
+          }
+        }
+
+        // Розподіл надлишку
+        int addPerBin = excess ~/ 256;
+        int remainder = excess % 256;
+
+        for (int i = 0; i < 256; i++) {
+          hist[i] += addPerBin;
+        }
+        for (int i = 0; i < remainder; i++) {
+          hist[i]++;
+        }
+
+        // Обчислення CDF
+        List<int> cdf = List.filled(256, 0);
+        int sum = 0;
+        for (int i = 0; i < 256; i++) {
+          sum += hist[i];
+          cdf[i] = sum;
+        }
+
+        // Нормалізація CDF
+        int minCdf = cdf.firstWhere((v) => v > 0, orElse: () => 0);
+        for (int i = 0; i < 256; i++) {
+          if (cdf[i] > 0) {
+            cdf[i] = ((cdf[i] - minCdf) * 255 / (sum - minCdf)).round();
+          }
+        }
+
+        // Зберігаємо CDF для тайлу
+        if (tileHistograms.length <= ty) {
+          tileHistograms.add([]);
+        }
+        if (tileHistograms[ty].length <= tx) {
+          tileHistograms[ty].add([]);
+        }
+        tileHistograms[ty][tx] = cdf;
+      }
+    }
+
+    // Інтерполяція для кожного пікселя
+    for (int y = 0; y < height; y++) {
+      for (int x = 0; x < width; x++) {
+        int val = input.getPixel(x, y).r.toInt();
+
+        // Визначення позиції в сітці тайлів
+        double fx = (x / tileWidth).clamp(0.0, gridSize - 1.0);
+        double fy = (y / tileHeight).clamp(0.0, gridSize - 1.0);
+
+        int tx1 = fx.floor();
+        int tx2 = (tx1 + 1).clamp(0, gridSize - 1);
+        int ty1 = fy.floor();
+        int ty2 = (ty1 + 1).clamp(0, gridSize - 1);
+
+        double wx = fx - tx1;
+        double wy = fy - ty1;
+
+        // Білінійна інтерполяція між CDF чотирьох сусідніх тайлів
+        int v11 = tileHistograms[ty1][tx1][val];
+        int v12 = tileHistograms[ty1][tx2][val];
+        int v21 = tileHistograms[ty2][tx1][val];
+        int v22 = tileHistograms[ty2][tx2][val];
+
+        double v1 = v11 * (1 - wx) + v12 * wx;
+        double v2 = v21 * (1 - wx) + v22 * wx;
+        int newVal = (v1 * (1 - wy) + v2 * wy).round();
+
+        output.setPixelRgb(x, y, newVal, newVal, newVal);
+      }
+    }
+
+    return output;
+  }
+
+  /// Адаптивна бінаризація методом Sauvola з використанням інтегральних зображень
+  img.Image _sauvolaThreshold(
+    img.Image input, {
+    int windowSize = 25,
+    double k = 0.2,
+    double r = 128,
+  }) {
+    final width = input.width;
+    final height = input.height;
+
+    // Інтегральні зображення для суми та суми квадратів
+    final integral = List.generate(
+      height + 1,
+      (_) => List.filled(width + 1, 0.0),
+    );
+    final integralSq = List.generate(
+      height + 1,
+      (_) => List.filled(width + 1, 0.0),
+    );
+
+    // Обчислення інтегральних зображень
+    for (int y = 0; y < height; y++) {
+      for (int x = 0; x < width; x++) {
+        final p = input.getPixel(x, y).r.toInt();
+        integral[y + 1][x + 1] =
+            p + integral[y][x + 1] + integral[y + 1][x] - integral[y][x];
+        integralSq[y + 1][x + 1] =
+            p * p +
+            integralSq[y][x + 1] +
+            integralSq[y + 1][x] -
+            integralSq[y][x];
+      }
+    }
+
+    final output = img.Image.from(input);
+    final int half = windowSize ~/ 2;
+
+    for (int y = 0; y < height; y++) {
+      for (int x = 0; x < width; x++) {
+        int x1 = max(0, x - half);
+        int y1 = max(0, y - half);
+        int x2 = min(width, x + half + 1);
+        int y2 = min(height, y + half + 1);
+        int count = (x2 - x1) * (y2 - y1);
+
+        double sum =
+            integral[y2][x2] -
+            integral[y1][x2] -
+            integral[y2][x1] +
+            integral[y1][x1];
+        double sqSum =
+            integralSq[y2][x2] -
+            integralSq[y1][x2] -
+            integralSq[y2][x1] +
+            integralSq[y1][x1];
+
+        double mean = sum / count;
+        double std = sqrt((sqSum - sum * sum / count) / count);
+
+        double threshold = mean * (1 + k * ((std / r) - 1));
         int pixel = input.getPixel(x, y).r.toInt();
 
-        int value = (pixel < (mean - c)) ? 0 : 255;
+        int value = (pixel < threshold) ? 0 : 255;
         output.setPixelRgb(x, y, value, value, value);
       }
     }
@@ -154,56 +323,36 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
     return output;
   }
 
-  img.Image _removeSmallComponents(img.Image input, {int minSize = 20}) {
-    final output = img.Image.from(input);
-
-    for (int y = 1; y < input.height - 1; y++) {
-      for (int x = 1; x < input.width - 1; x++) {
-        int v = input.getPixel(x, y).r.toInt();
-
-        if (v == 0) {
-          int blackNeighbors = 0;
-
-          for (int dy = -1; dy <= 1; dy++) {
-            for (int dx = -1; dx <= 1; dx++) {
-              if (dx == 0 && dy == 0) continue;
-              if (input.getPixel(x + dx, y + dy).r.toInt() == 0) {
-                blackNeighbors++;
-              }
-            }
-          }
-
-          if (blackNeighbors < 2) {
-            output.setPixelRgb(x, y, 255, 255, 255);
-          }
-        }
-      }
-    }
-
-    return output;
+  /// Морфологічне відкриття (ерозія + дилатація)
+  img.Image _morphologicalOpen(img.Image input, {int kernelSize = 2}) {
+    img.Image eroded = _erode(input, kernelSize: kernelSize);
+    img.Image opened = _dilate(eroded, kernelSize: kernelSize);
+    return opened;
   }
 
-  img.Image _morphologicalClose(img.Image input) {
-    img.Image dilated = _dilate(input);
-    img.Image closed = _erode(dilated);
+  /// Морфологічне закриття (дилатація + ерозія)
+  img.Image _morphologicalClose(img.Image input, {int kernelSize = 3}) {
+    img.Image dilated = _dilate(input, kernelSize: kernelSize);
+    img.Image closed = _erode(dilated, kernelSize: kernelSize);
     return closed;
   }
 
-  img.Image _dilate(img.Image input) {
+  /// Операція дилатації (розширення)
+  img.Image _dilate(img.Image input, {int kernelSize = 3}) {
     final output = img.Image.from(input);
-    const int kernelSize = 3;
+    final int offset = kernelSize ~/ 2;
 
     for (int y = 0; y < input.height; y++) {
       for (int x = 0; x < input.width; x++) {
-        num maxVal = 0;
+        int maxVal = 0;
 
-        for (int ky = -kernelSize ~/ 2; ky <= kernelSize ~/ 2; ky++) {
-          for (int kx = -kernelSize ~/ 2; kx <= kernelSize ~/ 2; kx++) {
+        for (int ky = -offset; ky <= offset; ky++) {
+          for (int kx = -offset; kx <= offset; kx++) {
             int nx = x + kx;
             int ny = y + ky;
 
             if (nx >= 0 && nx < input.width && ny >= 0 && ny < input.height) {
-              num pixelVal = input.getPixel(nx, ny).r;
+              int pixelVal = input.getPixel(nx, ny).r.toInt();
               if (pixelVal > maxVal) {
                 maxVal = pixelVal;
               }
@@ -218,21 +367,22 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
     return output;
   }
 
-  img.Image _erode(img.Image input) {
+  /// Операція ерозії (звуження)
+  img.Image _erode(img.Image input, {int kernelSize = 3}) {
     final output = img.Image.from(input);
-    const int kernelSize = 3;
+    final int offset = kernelSize ~/ 2;
 
     for (int y = 0; y < input.height; y++) {
       for (int x = 0; x < input.width; x++) {
-        num minVal = 255;
+        int minVal = 255;
 
-        for (int ky = -kernelSize ~/ 2; ky <= kernelSize ~/ 2; ky++) {
-          for (int kx = -kernelSize ~/ 2; kx <= kernelSize ~/ 2; kx++) {
+        for (int ky = -offset; ky <= offset; ky++) {
+          for (int kx = -offset; kx <= offset; kx++) {
             int nx = x + kx;
             int ny = y + ky;
 
             if (nx >= 0 && nx < input.width && ny >= 0 && ny < input.height) {
-              num pixelVal = input.getPixel(nx, ny).r;
+              int pixelVal = input.getPixel(nx, ny).r.toInt();
               if (pixelVal < minVal) {
                 minVal = pixelVal;
               }
@@ -246,6 +396,439 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
 
     return output;
   }
+
+  /// Покращений пошук символів з розділенням та об'єднанням (оновлено)
+  Future<void> _detectSymbols() async {
+    if (_processedImage == null) return;
+
+    final bytes = await _processedImage!.readAsBytes();
+    img.Image? image = img.decodeImage(bytes);
+    if (image == null) return;
+
+    // Якщо зображення вже бінаризоване — не інвертуємо
+    // Просто працюємо з темними пікселями як символами
+    List<_Component> components = await _findConnectedComponents(image);
+
+    components = _filterComponents(components, image.width, image.height);
+    components = _mergeComponents(components);
+
+    List<Rect> finalBoxes = await _splitMergedComponents(image, components);
+
+    finalBoxes.sort((a, b) {
+      if ((a.top - b.top).abs() < a.height * 0.3) {
+        return a.left.compareTo(b.left);
+      }
+      return a.top.compareTo(b.top);
+    });
+
+    setState(() {
+      _detectedSymbols
+        ..clear()
+        ..addAll(finalBoxes);
+
+      _measurementResult = "Знайдено символів: ${finalBoxes.length}";
+    });
+  }
+
+  /// Пошук зв'язних компонентів (8-зв'язність)
+  Future<List<_Component>> _findConnectedComponents(img.Image image) async {
+    final height = image.height;
+    final width = image.width;
+    final visited = List.generate(
+      height,
+      (_) => List<bool>.filled(width, false),
+    );
+    final List<_Component> components = [];
+
+    for (int y = 0; y < height; y++) {
+      for (int x = 0; x < width; x++) {
+        if (visited[y][x]) continue;
+
+        // Пропускаємо білі пікселі (фон)
+        if (image.getPixel(x, y).r.toInt() > 128) continue;
+
+        // BFS для пошуку компоненти
+        final List<Point<int>> stack = [Point(x, y)];
+        visited[y][x] = true;
+
+        final List<Point<int>> pixels = [];
+        int minX = x, maxX = x, minY = y, maxY = y;
+
+        while (stack.isNotEmpty) {
+          final p = stack.removeLast();
+          pixels.add(p);
+
+          minX = min(minX, p.x);
+          maxX = max(maxX, p.x);
+          minY = min(minY, p.y);
+          maxY = max(maxY, p.y);
+
+          // Перевірка 8 сусідів
+          for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+              if (dx == 0 && dy == 0) continue;
+
+              int nx = p.x + dx;
+              int ny = p.y + dy;
+
+              if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+              if (visited[ny][nx]) continue;
+              if (image.getPixel(nx, ny).r.toInt() > 128) continue;
+
+              visited[ny][nx] = true;
+              stack.add(Point(nx, ny));
+            }
+          }
+        }
+
+        // Створюємо компоненту
+        components.add(
+          _Component(
+            bounds: Rect.fromLTRB(
+              minX.toDouble(),
+              minY.toDouble(),
+              maxX.toDouble(),
+              maxY.toDouble(),
+            ),
+            pixels: pixels,
+            pixelCount: pixels.length,
+          ),
+        );
+      }
+    }
+
+    return components;
+  }
+
+  /// Фільтрація компонентів за різними критеріями
+  List<_Component> _filterComponents(
+    List<_Component> components,
+    int imageWidth,
+    int imageHeight,
+  ) {
+    return components.where((comp) {
+      final w = comp.bounds.width;
+      final h = comp.bounds.height;
+      final area = w * h;
+      final pixelCount = comp.pixelCount;
+
+      // Мінімальний розмір
+      if (w < 5 || h < 8) return false;
+
+      // Максимальний розмір (не більше 30% зображення)
+      if (w > imageWidth * 0.3 || h > imageHeight * 0.3) return false;
+
+      // Співвідношення сторін
+      final aspectRatio = w / h;
+      if (aspectRatio < _minAspectRatio || aspectRatio > _maxAspectRatio)
+        return false;
+
+      // Щільність заповнення
+      final density = pixelCount / area;
+      if (density < 0.15 || density > 0.95) return false;
+
+      // Твердість (solidity) - відношення площі компонента до площі опуклої оболонки
+      final solidity = _calculateSolidity(comp);
+      if (solidity < _minSolidity || solidity > _maxSolidity) return false;
+
+      return true;
+    }).toList();
+  }
+
+  /// Обчислення твердості (solidity) компоненти
+  double _calculateSolidity(_Component comp) {
+    if (comp.pixels.isEmpty) return 0;
+
+    // Знаходимо опуклу оболонку (спрощено - використовуємо bounding box)
+    // Для точнішого результату можна реалізувати алгоритм Грехема
+    final bounds = comp.bounds;
+    final hullArea = bounds.width * bounds.height;
+
+    return comp.pixelCount / hullArea;
+  }
+
+  /// Об'єднання близьких компонентів (для розірваних символів)
+  List<_Component> _mergeComponents(List<_Component> components) {
+    if (components.isEmpty) return components;
+
+    // Сортуємо за положенням зверху вниз, зліва направо
+    components.sort((a, b) {
+      if ((a.bounds.top - b.bounds.top).abs() < a.bounds.height * 0.3) {
+        return a.bounds.left.compareTo(b.bounds.left);
+      }
+      return a.bounds.top.compareTo(b.bounds.top);
+    });
+
+    List<_Component> merged = [];
+    _Component? current;
+
+    for (var comp in components) {
+      if (current == null) {
+        current = comp;
+        continue;
+      }
+
+      // Перевіряємо, чи можна об'єднати
+      final shouldMerge = _shouldMergeComponents(current, comp);
+
+      if (shouldMerge) {
+        // Об'єднуємо компоненти
+        final newBounds = Rect.fromLTRB(
+          min(current.bounds.left, comp.bounds.left),
+          min(current.bounds.top, comp.bounds.top),
+          max(current.bounds.right, comp.bounds.right),
+          max(current.bounds.bottom, comp.bounds.bottom),
+        );
+
+        final newPixels = [...current.pixels, ...comp.pixels];
+
+        current = _Component(
+          bounds: newBounds,
+          pixels: newPixels,
+          pixelCount: current.pixelCount + comp.pixelCount,
+        );
+      } else {
+        merged.add(current);
+        current = comp;
+      }
+    }
+
+    if (current != null) {
+      merged.add(current);
+    }
+
+    return merged;
+  }
+
+  /// Перевірка, чи варто об'єднувати дві компоненти
+  bool _shouldMergeComponents(_Component a, _Component b) {
+    // Горизонтальна відстань між компонентами
+    final horizontalDist = max(
+      0,
+      max(a.bounds.left, b.bounds.left) - min(a.bounds.right, b.bounds.right),
+    );
+
+    // Вертикальне перекриття
+    final verticalOverlap =
+        min(a.bounds.bottom, b.bounds.bottom) - max(a.bounds.top, b.bounds.top);
+
+    // Середня висота
+    final avgHeight = (a.bounds.height + b.bounds.height) / 2;
+
+    // Умови для об'єднання:
+    // 1. Відстань по горизонталі менша за половину висоти
+    // 2. Є вертикальне перекриття або вони дуже близько по вертикалі
+    // 3. Висоти подібні (різниця не більше 50%)
+
+    final heightDiff = (a.bounds.height - b.bounds.height).abs() / avgHeight;
+
+    return horizontalDist < avgHeight * 0.5 &&
+        verticalOverlap > -avgHeight * 0.3 &&
+        heightDiff < 0.5;
+  }
+
+  /// Розділення злитих компонентів (декілька символів в одному bounding box)
+  Future<List<Rect>> _splitMergedComponents(
+    img.Image binary,
+    List<_Component> components,
+  ) async {
+    List<Rect> result = [];
+
+    // Обчислюємо середню ширину символу для орієнтиру
+    double avgCharWidth = _calculateAverageCharWidth(components);
+    if (avgCharWidth == 0) avgCharWidth = 20; // значення за замовчуванням
+
+    for (var comp in components) {
+      final bounds = comp.bounds;
+      final width = bounds.width;
+      final height = bounds.height;
+
+      // Якщо компонента занадто широка (більше ніж у 2 рази від середньої ширини)
+      if (width > avgCharWidth * 2.2 && height > 10) {
+        // Спроба розділити за вертикальною проекцією
+        final splitBoxes = await _splitByVerticalProjection(
+          binary,
+          comp,
+          avgCharWidth,
+        );
+        result.addAll(splitBoxes);
+      } else {
+        result.add(bounds);
+      }
+    }
+
+    return result;
+  }
+
+  /// Обчислення середньої ширини символу
+  double _calculateAverageCharWidth(List<_Component> components) {
+    if (components.isEmpty) return 0;
+
+    double sum = 0;
+    int count = 0;
+
+    for (var comp in components) {
+      final w = comp.bounds.width;
+      final h = comp.bounds.height;
+
+      // Фільтруємо занадто малі або занадто великі компоненти
+      if (w > 5 && w < 100 && h > 8 && h < 100) {
+        sum += w;
+        count++;
+      }
+    }
+
+    return count > 0 ? sum / count : 0;
+  }
+
+  /// Розділення злитих символів за вертикальною проекцією
+  Future<List<Rect>> _splitByVerticalProjection(
+    img.Image binary,
+    _Component comp,
+    double avgCharWidth,
+  ) async {
+    List<Rect> result = [];
+    final bounds = comp.bounds;
+
+    // Вирізаємо область компоненти
+    final int x1 = bounds.left.toInt();
+    final int y1 = bounds.top.toInt();
+    final int x2 = bounds.right.toInt();
+    final int y2 = bounds.bottom.toInt();
+
+    // Обчислюємо вертикальну проекцію (кількість чорних пікселів у кожному стовпці)
+    List<int> projection = List.filled(x2 - x1 + 1, 0);
+
+    for (int x = x1; x <= x2; x++) {
+      for (int y = y1; y <= y2; y++) {
+        if (x < binary.width && y < binary.height) {
+          if (binary.getPixel(x, y).r.toInt() < 128) {
+            projection[x - x1]++;
+          }
+        }
+      }
+    }
+
+    // Згладжуємо проекцію
+    List<int> smoothed = _smoothProjection(projection, windowSize: 3);
+
+    // Знаходимо мінімуми (потенційні місця розрізу)
+    List<int> splitPoints = _findSplitPoints(smoothed, height: bounds.height);
+
+    // Якщо знайдено точки розрізу, створюємо нові bounding box-и
+    if (splitPoints.length >= 1) {
+      int prev = x1;
+      for (int sp in splitPoints) {
+        int splitX = x1 + sp;
+        int newWidth = splitX - prev;
+
+        // Мінімальна ширина для символу
+        if (newWidth > avgCharWidth * 0.4) {
+          result.add(
+            Rect.fromLTRB(
+              prev.toDouble(),
+              bounds.top,
+              splitX.toDouble(),
+              bounds.bottom,
+            ),
+          );
+        }
+        prev = splitX;
+      }
+
+      // Остання частина
+      double lastWidth = bounds.right - prev;
+      if (lastWidth > avgCharWidth * 0.4) {
+        result.add(
+          Rect.fromLTRB(
+            prev.toDouble(),
+            bounds.top,
+            bounds.right,
+            bounds.bottom,
+          ),
+        );
+      }
+    } else {
+      // Якщо не вдалося розділити, залишаємо як є
+      result.add(bounds);
+    }
+
+    return result;
+  }
+
+  /// Згладжування проекції
+  List<int> _smoothProjection(List<int> projection, {int windowSize = 3}) {
+    if (projection.length < windowSize) return projection;
+
+    List<int> smoothed = List.filled(projection.length, 0);
+    int half = windowSize ~/ 2;
+
+    for (int i = 0; i < projection.length; i++) {
+      int sum = 0;
+      int count = 0;
+
+      for (int j = -half; j <= half; j++) {
+        int idx = i + j;
+        if (idx >= 0 && idx < projection.length) {
+          sum += projection[idx];
+          count++;
+        }
+      }
+
+      smoothed[i] = sum ~/ count;
+    }
+
+    return smoothed;
+  }
+
+  /// Пошук точок розрізу в проекції
+  List<int> _findSplitPoints(List<int> projection, {required double height}) {
+    List<int> splits = [];
+    if (projection.isEmpty) return splits;
+
+    // Обчислюємо поріг для визначення мінімумів
+    int maxVal = projection.reduce(max);
+    int minVal = projection.reduce(min);
+    int threshold = minVal + (maxVal - minVal) ~/ 3;
+
+    // Шукаємо області, де проекція нижче порогу
+    bool inSplitZone = false;
+    int splitStart = 0;
+
+    for (int i = 0; i < projection.length; i++) {
+      if (projection[i] < threshold) {
+        if (!inSplitZone) {
+          inSplitZone = true;
+          splitStart = i;
+        }
+      } else {
+        if (inSplitZone) {
+          inSplitZone = false;
+          int splitEnd = i;
+
+          // Знаходимо точку з мінімальним значенням у цій зоні
+          int minPos = splitStart;
+          int minValue = projection[splitStart];
+
+          for (int j = splitStart; j < splitEnd; j++) {
+            if (projection[j] < minValue) {
+              minValue = projection[j];
+              minPos = j;
+            }
+          }
+
+          // Додаємо точку розрізу, якщо зона достатньо широка
+          if (splitEnd - splitStart > height * 0.3) {
+            splits.add(minPos);
+          }
+        }
+      }
+    }
+
+    return splits;
+  }
+
+  /// Клас для зберігання інформації про компоненту
 
   Future<bool> _requestPermission() async {
     if (await Permission.storage.request().isGranted) {
@@ -357,6 +940,30 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
     return file;
   }
 
+  Future<void> _saveMeasurementsToFile() async {
+    if (_detectedSymbols.isEmpty) return;
+
+    final dir = await getApplicationDocumentsDirectory();
+    final file = File('${dir.path}/measurements.csv');
+
+    final buffer = StringBuffer();
+    buffer.writeln("x,y,width,height");
+
+    for (var m in _detectedSymbols) {
+      buffer.writeln(
+        "${m.left},${m.top},${m.right - m.left},${m.bottom - m.top}}",
+      );
+    }
+
+    await file.writeAsString(buffer.toString());
+
+    if (mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Файл збережено: ${file.path}')));
+    }
+  }
+
   Widget _buildImageView(File? imageFile, String title) {
     if (imageFile == null) {
       return Container(
@@ -364,23 +971,7 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
           border: Border.all(color: Colors.grey.shade300),
           borderRadius: BorderRadius.circular(8),
         ),
-        child: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                Icons.image_not_supported,
-                size: 48,
-                color: Colors.grey.shade400,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Немає зображення',
-                style: TextStyle(color: Colors.grey.shade600),
-              ),
-            ],
-          ),
-        ),
+        child: const Center(child: Text('Немає зображення')),
       );
     }
 
@@ -395,25 +986,123 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
           ),
         ),
         Expanded(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: PhotoView(
-              imageProvider: FileImage(imageFile),
-              maxScale: PhotoViewComputedScale.covered * 4,
-              minScale: PhotoViewComputedScale.contained,
-              backgroundDecoration: BoxDecoration(color: Colors.grey.shade100),
-            ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              return FutureBuilder<ui.Image>(
+                future: _loadUiImage(imageFile),
+                builder: (context, snapshot) {
+                  if (!snapshot.hasData) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
+
+                  final image = snapshot.data!;
+
+                  // Обчислюємо масштаб, щоб зображення вмістилося в контейнер
+                  final scale = _calculateScaleToFit(
+                    imageWidth: image.width,
+                    imageHeight: image.height,
+                    containerWidth: constraints.maxWidth,
+                    containerHeight: constraints.maxHeight,
+                  );
+
+                  // Розміри зображення після масштабування
+                  final scaledWidth = image.width * scale;
+                  final scaledHeight = image.height * scale;
+
+                  // Зміщення для центрування зображення
+                  final offsetX = (constraints.maxWidth - scaledWidth) / 2;
+                  final offsetY = (constraints.maxHeight - scaledHeight) / 2;
+
+                  return ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: Stack(
+                      children: [
+                        // Фонове зображення
+                        PhotoView(
+                          backgroundDecoration: BoxDecoration(
+                            color: Colors.grey.withValues(alpha: .2),
+                          ),
+                          imageProvider: FileImage(imageFile),
+                          maxScale: PhotoViewComputedScale.covered * 4,
+                          minScale: PhotoViewComputedScale.contained,
+                        ),
+
+                        // Контейнер для відмальовування символів в правильних координатах
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: CustomPaint(
+                              painter: _SymbolsPainter(
+                                symbols: _detectedSymbols,
+                                imageWidth: image.width,
+                                imageHeight: image.height,
+                                scale: scale,
+                                offset: Offset(offsetX, offsetY),
+                              ),
+                            ),
+                          ),
+                        ),
+
+                        // Текст з номерами (опціонально)
+                        // ..._detectedSymbols.map((r) {
+                        //   return Positioned(
+                        //     left: offsetX + (r.left * scale) - 5,
+                        //     top: offsetY + (r.top * scale) - 8,
+                        //     child: Container(
+                        //       padding: const EdgeInsets.all(2),
+                        //       decoration: BoxDecoration(
+                        //         color: Colors.red.withOpacity(0.7),
+                        //         borderRadius: BorderRadius.circular(4),
+                        //       ),
+                        //       child: Text(
+                        //         '${_detectedSymbols.indexOf(r) + 1}',
+                        //         style: const TextStyle(
+                        //           color: Colors.white,
+                        //           fontSize: 8,
+                        //           fontWeight: FontWeight.bold,
+                        //         ),
+                        //       ),
+                        //     ),
+                        //   );
+                        // }),
+                      ],
+                    ),
+                  );
+                },
+              );
+            },
           ),
         ),
       ],
     );
   }
 
+  double _calculateScaleToFit({
+    required int imageWidth,
+    required int imageHeight,
+    required double containerWidth,
+    required double containerHeight,
+  }) {
+    final scaleX = containerWidth / imageWidth;
+    final scaleY = containerHeight / imageHeight;
+
+    // Використовуємо менший масштаб, щоб зображення повністю вмістилося
+    return scaleX < scaleY ? scaleX : scaleY;
+  }
+
+  // Кастомний painter для відмальовування рамок
+
+  Future<ui.Image> _loadUiImage(File file) async {
+    final bytes = await file.readAsBytes();
+    final codec = await ui.instantiateImageCodec(bytes);
+    final frame = await codec.getNextFrame();
+    return frame.image;
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Обробка зображень'),
+        title: const Text('Покращене виділення символів'),
         centerTitle: true,
         elevation: 2,
       ),
@@ -458,15 +1147,59 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
             Expanded(
               child: Column(
                 children: [
-                  Expanded(child: _buildImageView(_originalImage, 'Оригінал')),
-                  const SizedBox(height: 8),
                   Expanded(
-                    child: _buildImageView(_processedImage, 'Оброблене'),
+                    child: _buildImageView(
+                      _originalImage,
+                      'Оригінальне зображення',
+                    ),
                   ),
+                  _detectedSymbols.isEmpty
+                      ? Expanded(
+                          child: _buildImageView(
+                            _processedImage,
+                            'Оброблене зображення',
+                          ),
+                        )
+                      : SizedBox(),
                 ],
               ),
             ),
-            SizedBox(height: 8),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: ElevatedButton(
+                    onPressed: _detectSymbols,
+                    child: const Text('Знайти символи'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: ElevatedButton(
+                    onPressed: _saveMeasurementsToFile,
+                    child: const Text('Зберегти виміри'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            if (_measurementResult.isNotEmpty)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.grey.shade300),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  _measurementResult,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            const SizedBox(height: 8),
             ElevatedButton.icon(
               icon: _isSaving
                   ? const SizedBox(
@@ -476,11 +1209,67 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
                     )
                   : const Icon(Icons.save_alt),
               onPressed: _isSaving ? null : _saveImageToGallery,
-              label: Text('Зберегти в галерею'),
+              label: Text(_isSaving ? 'Збереження...' : 'Зберегти в галерею'),
+              style: ElevatedButton.styleFrom(
+                minimumSize: const Size(double.infinity, 48),
+              ),
             ),
           ],
         ),
       ),
     );
+  }
+}
+
+class _Component {
+  final Rect bounds;
+  final List<Point<int>> pixels;
+  final int pixelCount;
+
+  _Component({
+    required this.bounds,
+    required this.pixels,
+    required this.pixelCount,
+  });
+}
+
+class _SymbolsPainter extends CustomPainter {
+  final List<Rect> symbols;
+  final int imageWidth;
+  final int imageHeight;
+  final double scale;
+  final Offset offset;
+
+  _SymbolsPainter({
+    required this.symbols,
+    required this.imageWidth,
+    required this.imageHeight,
+    required this.scale,
+    required this.offset,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = Colors.red
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2;
+
+    for (final rect in symbols) {
+      final scaledRect = Rect.fromLTWH(
+        offset.dx + rect.left * scale,
+        offset.dy + rect.top * scale,
+        rect.width * scale,
+        rect.height * scale,
+      );
+      canvas.drawRect(scaledRect, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _SymbolsPainter oldDelegate) {
+    return oldDelegate.symbols != symbols ||
+        oldDelegate.scale != scale ||
+        oldDelegate.offset != offset;
   }
 }
