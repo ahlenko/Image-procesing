@@ -10,6 +10,7 @@ import 'package:image_gallery_saver_plus/image_gallery_saver_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'dart:convert';
 import 'dart:math';
+import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 
 void main() {
   runApp(const MyApp());
@@ -44,6 +45,11 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
   String _measurementResult = '';
   final List<Map<String, dynamic>> _measurements = [];
   final List<Rect> _detectedSymbols = [];
+  final List<String> _recognizedTexts = [];
+  final PhotoViewController _photoController = PhotoViewController();
+  double _photoScale = 1.0;
+  Offset _photoPosition = Offset.zero;
+  int? _hoveredIndex;
 
   // Параметри для налаштування (можна зробити регульованими через UI)
   double _sauvolaK = 0.2; // параметр k для методу Sauvola
@@ -52,6 +58,24 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
   double _maxAspectRatio = 2.5; // максимальне співвідношення сторін
   double _minSolidity = 0.3; // мінімальна твердість (solidity)
   double _maxSolidity = 1.0; // максимальна твердість
+
+  @override
+  void initState() {
+    super.initState();
+    _photoController.addIgnorableListener(() {
+      final value = _photoController.value;
+      setState(() {
+        _photoScale = value.scale ?? 1.0;
+        _photoPosition = value.position;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _photoController.dispose();
+    super.dispose();
+  }
 
   Future<void> _pickImage() async {
     try {
@@ -397,37 +421,51 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
     return output;
   }
 
-  /// Покращений пошук символів з розділенням та об'єднанням (оновлено)
+  /// Використання Google ML Kit для розпізнавання тексту та символів
   Future<void> _detectSymbols() async {
-    if (_processedImage == null) return;
+    if (_originalImage == null) return;
 
-    final bytes = await _processedImage!.readAsBytes();
-    img.Image? image = img.decodeImage(bytes);
-    if (image == null) return;
+    try {
+      final inputImage = InputImage.fromFile(_originalImage!);
+      final textRecognizer = TextRecognizer(
+        script: TextRecognitionScript.latin,
+      );
 
-    // Якщо зображення вже бінаризоване — не інвертуємо
-    // Просто працюємо з темними пікселями як символами
-    List<_Component> components = await _findConnectedComponents(image);
+      final RecognizedText recognizedText = await textRecognizer.processImage(
+        inputImage,
+      );
 
-    components = _filterComponents(components, image.width, image.height);
-    components = _mergeComponents(components);
+      final List<Rect> boxes = [];
+      final List<String> words = [];
 
-    List<Rect> finalBoxes = await _splitMergedComponents(image, components);
-
-    finalBoxes.sort((a, b) {
-      if ((a.top - b.top).abs() < a.height * 0.3) {
-        return a.left.compareTo(b.left);
+      for (final block in recognizedText.blocks) {
+        for (final line in block.lines) {
+          for (final element in line.elements) {
+            boxes.add(element.boundingBox);
+            words.add(element.text);
+          }
+        }
       }
-      return a.top.compareTo(b.top);
-    });
 
-    setState(() {
-      _detectedSymbols
-        ..clear()
-        ..addAll(finalBoxes);
+      await textRecognizer.close();
 
-      _measurementResult = "Знайдено символів: ${finalBoxes.length}";
-    });
+      setState(() {
+        _detectedSymbols
+          ..clear()
+          ..addAll(boxes);
+
+        _recognizedTexts
+          ..clear()
+          ..addAll(words);
+
+        _measurementResult =
+            "Знайдено елементів тексту: ${boxes.length}\n${words.join(" ")}";
+      });
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Помилка розпізнавання тексту: $e')),
+      );
+    }
   }
 
   /// Пошук зв'язних компонентів (8-зв'язність)
@@ -709,20 +747,16 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
       }
     }
 
-    // Згладжуємо проекцію
     List<int> smoothed = _smoothProjection(projection, windowSize: 3);
 
-    // Знаходимо мінімуми (потенційні місця розрізу)
     List<int> splitPoints = _findSplitPoints(smoothed, height: bounds.height);
 
-    // Якщо знайдено точки розрізу, створюємо нові bounding box-и
-    if (splitPoints.length >= 1) {
+    if (splitPoints.isNotEmpty) {
       int prev = x1;
       for (int sp in splitPoints) {
         int splitX = x1 + sp;
         int newWidth = splitX - prev;
 
-        // Мінімальна ширина для символу
         if (newWidth > avgCharWidth * 0.4) {
           result.add(
             Rect.fromLTRB(
@@ -736,7 +770,6 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
         prev = splitX;
       }
 
-      // Остання частина
       double lastWidth = bounds.right - prev;
       if (lastWidth > avgCharWidth * 0.4) {
         result.add(
@@ -749,14 +782,12 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
         );
       }
     } else {
-      // Якщо не вдалося розділити, залишаємо як є
       result.add(bounds);
     }
 
     return result;
   }
 
-  /// Згладжування проекції
   List<int> _smoothProjection(List<int> projection, {int windowSize = 3}) {
     if (projection.length < windowSize) return projection;
 
@@ -781,17 +812,14 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
     return smoothed;
   }
 
-  /// Пошук точок розрізу в проекції
   List<int> _findSplitPoints(List<int> projection, {required double height}) {
     List<int> splits = [];
     if (projection.isEmpty) return splits;
 
-    // Обчислюємо поріг для визначення мінімумів
     int maxVal = projection.reduce(max);
     int minVal = projection.reduce(min);
     int threshold = minVal + (maxVal - minVal) ~/ 3;
 
-    // Шукаємо області, де проекція нижче порогу
     bool inSplitZone = false;
     int splitStart = 0;
 
@@ -806,7 +834,6 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
           inSplitZone = false;
           int splitEnd = i;
 
-          // Знаходимо точку з мінімальним значенням у цій зоні
           int minPos = splitStart;
           int minValue = projection[splitStart];
 
@@ -817,7 +844,6 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
             }
           }
 
-          // Додаємо точку розрізу, якщо зона достатньо широка
           if (splitEnd - splitStart > height * 0.3) {
             splits.add(minPos);
           }
@@ -827,8 +853,6 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
 
     return splits;
   }
-
-  /// Клас для зберігання інформації про компоненту
 
   Future<bool> _requestPermission() async {
     if (await Permission.storage.request().isGranted) {
@@ -997,7 +1021,6 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
 
                   final image = snapshot.data!;
 
-                  // Обчислюємо масштаб, щоб зображення вмістилося в контейнер
                   final scale = _calculateScaleToFit(
                     imageWidth: image.width,
                     imageHeight: image.height,
@@ -1005,11 +1028,9 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
                     containerHeight: constraints.maxHeight,
                   );
 
-                  // Розміри зображення після масштабування
                   final scaledWidth = image.width * scale;
                   final scaledHeight = image.height * scale;
 
-                  // Зміщення для центрування зображення
                   final offsetX = (constraints.maxWidth - scaledWidth) / 2;
                   final offsetY = (constraints.maxHeight - scaledHeight) / 2;
 
@@ -1017,8 +1038,8 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
                     borderRadius: BorderRadius.circular(8),
                     child: Stack(
                       children: [
-                        // Фонове зображення
                         PhotoView(
+                          controller: _photoController,
                           backgroundDecoration: BoxDecoration(
                             color: Colors.grey.withValues(alpha: .2),
                           ),
@@ -1027,43 +1048,49 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
                           minScale: PhotoViewComputedScale.contained,
                         ),
 
-                        // Контейнер для відмальовування символів в правильних координатах
-                        Positioned.fill(
-                          child: IgnorePointer(
-                            child: CustomPaint(
-                              painter: _SymbolsPainter(
-                                symbols: _detectedSymbols,
-                                imageWidth: image.width,
-                                imageHeight: image.height,
-                                scale: scale,
-                                offset: Offset(offsetX, offsetY),
+                        ...List.generate(_detectedSymbols.length, (i) {
+                          final rect = _detectedSymbols[i];
+
+                          final scaledRect = Rect.fromLTWH(
+                            offsetX +
+                                rect.left * scale * _photoScale +
+                                _photoPosition.dx,
+                            offsetY +
+                                rect.top * scale * _photoScale +
+                                _photoPosition.dy,
+                            rect.width * scale * _photoScale,
+                            rect.height * scale * _photoScale,
+                          );
+
+                          return Positioned(
+                            left: scaledRect.left,
+                            top: scaledRect.top,
+                            width: scaledRect.width,
+                            height: scaledRect.height,
+                            child: GestureDetector(
+                              onPanDown: (_) {
+                                setState(() {
+                                  _hoveredIndex = i;
+                                });
+                              },
+                              onPanEnd: (_) {
+                                setState(() {
+                                  _hoveredIndex = null;
+                                });
+                              },
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  border: Border.all(
+                                    color: _hoveredIndex == i
+                                        ? Colors.green
+                                        : Colors.red,
+                                    width: 2,
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
-                        ),
-
-                        // Текст з номерами (опціонально)
-                        // ..._detectedSymbols.map((r) {
-                        //   return Positioned(
-                        //     left: offsetX + (r.left * scale) - 5,
-                        //     top: offsetY + (r.top * scale) - 8,
-                        //     child: Container(
-                        //       padding: const EdgeInsets.all(2),
-                        //       decoration: BoxDecoration(
-                        //         color: Colors.red.withOpacity(0.7),
-                        //         borderRadius: BorderRadius.circular(4),
-                        //       ),
-                        //       child: Text(
-                        //         '${_detectedSymbols.indexOf(r) + 1}',
-                        //         style: const TextStyle(
-                        //           color: Colors.white,
-                        //           fontSize: 8,
-                        //           fontWeight: FontWeight.bold,
-                        //         ),
-                        //       ),
-                        //     ),
-                        //   );
-                        // }),
+                          );
+                        }),
                       ],
                     ),
                   );
@@ -1085,11 +1112,8 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
     final scaleX = containerWidth / imageWidth;
     final scaleY = containerHeight / imageHeight;
 
-    // Використовуємо менший масштаб, щоб зображення повністю вмістилося
     return scaleX < scaleY ? scaleX : scaleY;
   }
-
-  // Кастомний painter для відмальовування рамок
 
   Future<ui.Image> _loadUiImage(File file) async {
     final bytes = await file.readAsBytes();
@@ -1102,116 +1126,172 @@ class _ImageProcessorScreenState extends State<ImageProcessorScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Покращене виділення символів'),
+        title: const Text('Text Recognition & Measurement'),
         centerTitle: true,
         elevation: 2,
       ),
       body: Padding(
         padding: const EdgeInsets.all(16.0),
-        child: Column(
+        child: Row(
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: ElevatedButton.icon(
-                    onPressed: _pickImage,
-                    icon: const Icon(Icons.upload_file),
-                    label: const Text('Завантажити'),
-                    style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
+            Expanded(
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          onPressed: _pickImage,
+                          icon: const Icon(Icons.upload_file),
+                          label: const Text('Завантажити'),
+                          style: ElevatedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          onPressed: _originalImage != null && !_isProcessing
+                              ? _processImage
+                              : null,
+                          icon: _isProcessing
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.auto_awesome),
+                          label: Text(
+                            _isProcessing ? 'Обробка...' : 'Обробити',
+                          ),
+                          style: ElevatedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Expanded(
+                    child: Column(
+                      children: [
+                        Expanded(
+                          child: _buildImageView(
+                            _originalImage,
+                            'Оригінальне зображення',
+                          ),
+                        ),
+                        Expanded(
+                          child: _buildImageView(
+                            _processedImage,
+                            'Оброблене зображення',
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: ElevatedButton.icon(
-                    onPressed: _originalImage != null && !_isProcessing
-                        ? _processImage
-                        : null,
-                    icon: _isProcessing
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton(
+                          onPressed: _detectSymbols,
+                          child: const Text('Знайти символи'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ElevatedButton(
+                          onPressed: _saveMeasurementsToFile,
+                          child: const Text('Зберегти виміри'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+
+                  const SizedBox(height: 8),
+                  ElevatedButton.icon(
+                    icon: _isSaving
                         ? const SizedBox(
                             width: 20,
                             height: 20,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : const Icon(Icons.auto_awesome),
-                    label: Text(_isProcessing ? 'Обробка...' : 'Обробити'),
+                        : const Icon(Icons.save_alt),
+                    onPressed: _isSaving ? null : _saveImageToGallery,
+                    label: Text(
+                      _isSaving ? 'Збереження...' : 'Зберегти в галерею',
+                    ),
                     style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      minimumSize: const Size(double.infinity, 48),
                     ),
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Expanded(
-              child: Column(
-                children: [
-                  Expanded(
-                    child: _buildImageView(
-                      _originalImage,
-                      'Оригінальне зображення',
-                    ),
-                  ),
-                  _detectedSymbols.isEmpty
-                      ? Expanded(
-                          child: _buildImageView(
-                            _processedImage,
-                            'Оброблене зображення',
-                          ),
-                        )
-                      : SizedBox(),
                 ],
               ),
             ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: ElevatedButton(
-                    onPressed: _detectSymbols,
-                    child: const Text('Знайти символи'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: ElevatedButton(
-                    onPressed: _saveMeasurementsToFile,
-                    child: const Text('Зберегти виміри'),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            if (_measurementResult.isNotEmpty)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  border: Border.all(color: Colors.grey.shade300),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  _measurementResult,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ),
-            const SizedBox(height: 8),
-            ElevatedButton.icon(
-              icon: _isSaving
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.save_alt),
-              onPressed: _isSaving ? null : _saveImageToGallery,
-              label: Text(_isSaving ? 'Збереження...' : 'Зберегти в галерею'),
-              style: ElevatedButton.styleFrom(
-                minimumSize: const Size(double.infinity, 48),
+            SizedBox(width: 16),
+            Expanded(
+              child: Column(
+                children: [
+                  if (_measurementResult.isNotEmpty)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: Colors.grey.shade300),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: SelectableText(
+                        _measurementResult,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  SizedBox(height: 12),
+                  if (_recognizedTexts.isNotEmpty)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(8),
+                      margin: const EdgeInsets.only(top: 6),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: Colors.grey.shade300),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: SelectableText(
+                        "Розпізнаний текст:\n${_recognizedTexts.asMap().entries.map((e) {
+                          return e.value;
+                        }).join(" | ")}",
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                    ),
+                  if (_hoveredIndex != null &&
+                      _hoveredIndex! < _detectedSymbols.length)
+                    Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(top: 12),
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: Colors.green.withValues(alpha: .1),
+                        border: Border.all(color: Colors.green),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        "Виміри для символу ${_hoveredIndex! + 1}:\n" +
+                            "x: ${_detectedSymbols[_hoveredIndex!].left.toInt()}, "
+                                "y: ${_detectedSymbols[_hoveredIndex!].top.toInt()}, "
+                                "width: ${_detectedSymbols[_hoveredIndex!].width.toInt()}, "
+                                "height: ${_detectedSymbols[_hoveredIndex!].height.toInt()}, "
+                                "Значення: ${_recognizedTexts.length > _hoveredIndex! ? _recognizedTexts[_hoveredIndex!] : "N/A"}",
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                    ),
+                ],
               ),
             ),
           ],
